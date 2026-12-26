@@ -21,6 +21,7 @@
 
 const { JWT } = require('google-auth-library');
 const LOGO_DATA_URI = require('./_logo.js');
+const { getEnabledMonths } = require('./_months.js');
 
 // ---------------------- CONFIGURACIÓN DEL ESPACIO ----------------------
 const START_HOUR = 8;
@@ -30,11 +31,7 @@ const BUFFER_MINUTES = 30;
 const NO_BUFFER_TAG = '#sinbuffer';
 const BUFFER_BEFORE_TAG = '#bufferantes';
 const DAYS_PER_WEEK = 6; // lunes a sábado
-// Meses que el público puede abrir (formato 'AAAA-MM'). Cualquier otro mes se muestra
-// como "Próximamente". Se puede cambiar acá, o sin tocar el código con la variable de
-// entorno ENABLED_MONTHS en Vercel (ej: 2027-01,2027-02). Más adelante esto se va a
-// poder administrar desde un panel con usuario.
-const DEFAULT_ENABLED_MONTHS = ['2027-01', '2027-02'];
+// (Los meses habilitados ya no se configuran acá: se administran desde /admin. Ver _months.js.)
 const MONTHLY_TAG = '#mensual';
 const MARK_RECURRING_AS_MONTHLY = false; // true = todo evento repetido semanalmente se marca como mensual
 const TZ_OFFSET_HOURS = 3; // Argentina (Tucumán) = UTC-3, sin horario de verano
@@ -53,7 +50,7 @@ module.exports = async (req, res) => {
     const today = civilDate(tucumanShifted.getUTCFullYear(), tucumanShifted.getUTCMonth(), tucumanShifted.getUTCDate());
 
     const base = baseUrl(req);
-    const enabled = getEnabledMonths();
+    const enabled = await getEnabledMonths();
     const monthKey = typeof params.month === 'string' ? params.month : '';
 
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -131,12 +128,6 @@ async function fetchCalendarEvents(timeMinUTC, timeMaxUTC) {
 }
 
 // ==================== MESES HABILITADOS ====================
-function getEnabledMonths() {
-  var raw = process.env.ENABLED_MONTHS;
-  var list = raw ? raw.split(',') : DEFAULT_ENABLED_MONTHS;
-  return list.map(function (m) { return String(m).trim(); }).filter(function (m) { return /^\d{4}-(0[1-9]|1[0-2])$/.test(m); });
-}
-
 // Primer y último lunes cuya semana (lun-sáb) toca algún día del mes dado.
 function weekTouchesMonth(monday, year, monthIndex) {
   for (var d = 0; d < DAYS_PER_WEEK; d++) {

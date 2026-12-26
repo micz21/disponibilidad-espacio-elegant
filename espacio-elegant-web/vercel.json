@@ -1,5 +1,6 @@
 {
   "rewrites": [
+    { "source": "/admin", "destination": "/api/admin" },
     { "source": "/", "destination": "/api/disponibilidad" },
     { "source": "/(.*)", "destination": "/api/disponibilidad" }
   ]
