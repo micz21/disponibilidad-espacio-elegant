@@ -30,7 +30,11 @@ const BUFFER_MINUTES = 30;
 const NO_BUFFER_TAG = '#sinbuffer';
 const BUFFER_BEFORE_TAG = '#bufferantes';
 const DAYS_PER_WEEK = 6; // lunes a sábado
-const MAX_MONTHS_AHEAD = 1; // deja ver el mes actual completo + el siguiente completo
+// Meses que el público puede abrir (formato 'AAAA-MM'). Cualquier otro mes se muestra
+// como "Próximamente". Se puede cambiar acá, o sin tocar el código con la variable de
+// entorno ENABLED_MONTHS en Vercel (ej: 2027-01,2027-02). Más adelante esto se va a
+// poder administrar desde un panel con usuario.
+const DEFAULT_ENABLED_MONTHS = ['2027-01', '2027-02'];
 const MONTHLY_TAG = '#mensual';
 const MARK_RECURRING_AS_MONTHLY = false; // true = todo evento repetido semanalmente se marca como mensual
 const TZ_OFFSET_HOURS = 3; // Argentina (Tucumán) = UTC-3, sin horario de verano
@@ -48,29 +52,28 @@ module.exports = async (req, res) => {
     const tucumanShifted = new Date(nowUTC.getTime() - TZ_OFFSET_HOURS * 3600000);
     const today = civilDate(tucumanShifted.getUTCFullYear(), tucumanShifted.getUTCMonth(), tucumanShifted.getUTCDate());
 
-    // Se puede ver 1 semana hacia atrás además de la actual (referencia/margen).
-    const minMonday = addDays(getMonday(today), -7);
+    const base = baseUrl(req);
+    const enabled = getEnabledMonths();
+    const monthKey = typeof params.month === 'string' ? params.month : '';
 
-    // El mes siguiente recién se "libera" en la vista pública al llegar a la
-    // última semana del mes actual (momento en que se confirman las renovaciones
-    // con los clientes). Antes de eso, el tope de navegación es fin del mes actual.
-    // El domingo no se muestra en la grilla (lun-sáb), pero para esta comprobación
-    // lo contamos como si ya fuera el lunes que sigue.
-    const lastDayOfCurrentMonth = civilDate(today.getUTCFullYear(), today.getUTCMonth() + 1, 0);
-    const lastWeekStartOfCurrentMonth = getMonday(lastDayOfCurrentMonth);
-    // "Última semana del mes" = últimos 7 días calendario del mes (no agrupado por
-    // lunes-a-lunes), para que no falle cuando el último día del mes cae justo lunes
-    // (en ese caso, la semana "lunes a lunes" quedaría casi entera en el mes
-    // siguiente, y hoy nunca parecería estar "en la última semana" de verdad).
-    const daysInCurrentMonth = lastDayOfCurrentMonth.getUTCDate();
-    const nextMonthUnlocked = today.getUTCDate() >= (daysInCurrentMonth - 6);
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store'); // siempre datos frescos, sin problemas de caché
 
-    const maxMonday = nextMonthUnlocked
-      ? getMonday(civilDate(today.getUTCFullYear(), today.getUTCMonth() + 1 + MAX_MONTHS_AHEAD, 0))
-      : lastWeekStartOfCurrentMonth;
+    // Sin mes (o con un mes no habilitado): se muestra la lista de meses.
+    if (enabled.indexOf(monthKey) === -1) {
+      res.status(200).send(renderMonthsPage({ enabled, base, today }));
+      return;
+    }
 
-    let monday = params.start ? parseCivilDate(params.start) : today;
-    monday = getMonday(monday);
+    // Semanas navegables = las que tienen al menos un día (lun-sáb) del mes elegido.
+    const mp = monthKey.split('-').map(Number);
+    const monthYear = mp[0], monthIndex = mp[1] - 1;
+    const range = monthWeekRange(monthYear, monthIndex);
+    const minMonday = range.min, maxMonday = range.max;
+
+    let monday = (typeof params.start === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(params.start))
+      ? getMonday(parseCivilDate(params.start))
+      : minMonday;
     if (monday.getTime() < minMonday.getTime()) monday = minMonday;
     if (monday.getTime() > maxMonday.getTime()) monday = maxMonday;
 
@@ -81,10 +84,8 @@ module.exports = async (req, res) => {
     const events = await fetchCalendarEvents(queryStartUTC, queryEndUTC);
     const occupiedByDay = buildOccupiedByDay(events, monday, DAYS_PER_WEEK);
 
-    const html = renderWeekPage({ monday, sunday, occupiedByDay, minMonday, maxMonday, todaysBaseUrl: baseUrl(req) });
+    const html = renderWeekPage({ monday, sunday, occupiedByDay, minMonday, maxMonday, todaysBaseUrl: base, monthKey, monthYear, monthIndex });
 
-    res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    res.setHeader('Cache-Control', 'no-store'); // siempre datos frescos, sin problemas de caché
     res.status(200).send(html);
   } catch (err) {
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
@@ -127,6 +128,30 @@ async function fetchCalendarEvents(timeMinUTC, timeMaxUTC) {
 
   const data = await resp.json();
   return data.items || [];
+}
+
+// ==================== MESES HABILITADOS ====================
+function getEnabledMonths() {
+  var raw = process.env.ENABLED_MONTHS;
+  var list = raw ? raw.split(',') : DEFAULT_ENABLED_MONTHS;
+  return list.map(function (m) { return String(m).trim(); }).filter(function (m) { return /^\d{4}-(0[1-9]|1[0-2])$/.test(m); });
+}
+
+// Primer y último lunes cuya semana (lun-sáb) toca algún día del mes dado.
+function weekTouchesMonth(monday, year, monthIndex) {
+  for (var d = 0; d < DAYS_PER_WEEK; d++) {
+    var day = addDays(monday, d);
+    if (day.getUTCFullYear() === year && day.getUTCMonth() === monthIndex) return true;
+  }
+  return false;
+}
+
+function monthWeekRange(year, monthIndex) {
+  var min = getMonday(civilDate(year, monthIndex, 1));
+  while (!weekTouchesMonth(min, year, monthIndex)) min = addDays(min, 7);
+  var max = getMonday(civilDate(year, monthIndex + 1, 0));
+  while (!weekTouchesMonth(max, year, monthIndex)) max = addDays(max, -7);
+  return { min: min, max: max };
 }
 
 // ==================== FECHAS "CIVILES" (año/mes/día, sin horas) ====================
@@ -231,49 +256,7 @@ function baseUrl(req) {
 }
 
 // ==================== HTML / ESTILOS (mobile-first) ====================
-function renderWeekPage(opts) {
-  var monday = opts.monday, sunday = opts.sunday, occupiedByDay = opts.occupiedByDay;
-  var minMonday = opts.minMonday, maxMonday = opts.maxMonday, base = opts.todaysBaseUrl;
-
-  var slots = buildSlotLabels();
-
-  var headerCells = '';
-  for (var d = 0; d < DAYS_PER_WEEK; d++) {
-    var dayDate = addDays(monday, d);
-    headerCells += '<th><span class="dname">' + DIAS_CORTO[dayDate.getUTCDay()] + '</span><span class="dnum">' + dayDate.getUTCDate() + '</span></th>';
-  }
-
-  var rowsHtml = '';
-  for (var s = 0; s < slots.length; s++) {
-    var slot = slots[s];
-    rowsHtml += '<tr><td class="hour">' + slot.label + '</td>';
-    for (var d2 = 0; d2 < DAYS_PER_WEEK; d2++) {
-      var dayDate2 = addDays(monday, d2);
-      var slotStartUTC = civilDateTimeToUTC(dayDate2, slot.h, slot.m);
-      var slotEndUTC = new Date(slotStartUTC.getTime() + SLOT_MINUTES * 60000);
-      var intervals = occupiedByDay[d2] || [];
-      var occupied = isSlotOccupied(slotStartUTC, slotEndUTC, intervals);
-      var dot = occupied && hasMonthlyIn(slotStartUTC, slotEndUTC, intervals) ? '<span class="mensual"></span>' : '';
-      rowsHtml += '<td class="' + (occupied ? 'ocupado' : 'disponible') + '">' + dot + '</td>';
-    }
-    rowsHtml += '</tr>';
-  }
-
-  var prevMonday = addDays(monday, -7);
-  var nextMonday = addDays(monday, 7);
-  var canPrev = prevMonday.getTime() >= minMonday.getTime();
-  var canNext = nextMonday.getTime() <= maxMonday.getTime();
-
-  var prevBtn = canPrev
-    ? '<a class="nav-btn" href="' + base + '/?start=' + fmtCivil(prevMonday) + '">&larr; Anterior</a>'
-    : '<span class="nav-btn disabled">&larr; Anterior</span>';
-  var nextBtn = canNext
-    ? '<a class="nav-btn" href="' + base + '/?start=' + fmtCivil(nextMonday) + '">Siguiente &rarr;</a>'
-    : '<span class="nav-btn disabled">Siguiente &rarr;</span>';
-
-  var rangeLabel = monday.getUTCDate() + ' – ' + sunday.getUTCDate() + ' ' + MESES[sunday.getUTCMonth()].substring(0, 3) + '.';
-  var footnote = canNext ? '' : '<p class="footnote">Por ahora se pueden ver turnos hasta ' + MESES[maxMonday.getUTCMonth()] + '.</p>';
-
+function pageHead() {
   return '' +
 '<!DOCTYPE html><html lang="es"><head><meta charset="UTF-8">' +
 '<meta name="viewport" content="width=device-width, initial-scale=1">' +
@@ -315,13 +298,96 @@ function renderWeekPage(opts) {
 '  .mensual{position:absolute;top:2px;right:2px;width:6px;height:6px;border-radius:50%;background:#fff;}' +
 '  .footnote{text-align:center;font-size:11px;color:#8a8172;margin-top:14px;}' +
 '  @media (min-width:480px){ td{height:22px;} th{font-size:12px;padding:9px 2px;} th .dnum{font-size:15px;} td.hour{font-size:13px;} }' +
-'</style></head><body>' +
+'  .month-switch{text-align:center;margin:8px 0 0;font-size:13px;}' +
+'  .month-switch a{color:var(--gold);font-weight:600;text-decoration:none;border-bottom:1px solid var(--gold);padding-bottom:1px;}' +
+'  .lead{text-align:center;font-size:14px;color:#5a5245;margin:14px 0 0;}' +
+'  .months{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:14px 0 6px;}' +
+'  .year{grid-column:1/-1;text-align:center;font-family:Georgia,"Times New Roman",serif;font-size:16px;letter-spacing:1.5px;color:var(--gold);margin:6px 0 0;}' +
+'  .month-btn{display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:68px;text-align:center;text-decoration:none;color:var(--ink);background:var(--disponible);border:1px solid var(--gold);border-radius:12px;font-size:15px;font-weight:700;padding:8px 4px;}' +
+'  .month-btn small{display:block;font-size:10.5px;font-weight:600;margin-top:4px;color:#7a7266;letter-spacing:.3px;}' +
+'  .month-btn.off{background:transparent;border:1px dashed #cfc5ae;color:#a79f90;font-weight:600;}' +
+'  .month-btn.off small{color:#a79f90;}' +
+'</style></head><body>';
+}
+
+function renderWeekPage(opts) {
+  var monday = opts.monday, sunday = opts.sunday, occupiedByDay = opts.occupiedByDay;
+  var minMonday = opts.minMonday, maxMonday = opts.maxMonday, base = opts.todaysBaseUrl;
+  var monthKey = opts.monthKey;
+
+  var slots = buildSlotLabels();
+
+  var headerCells = '';
+  for (var d = 0; d < DAYS_PER_WEEK; d++) {
+    var dayDate = addDays(monday, d);
+    headerCells += '<th><span class="dname">' + DIAS_CORTO[dayDate.getUTCDay()] + '</span><span class="dnum">' + dayDate.getUTCDate() + '</span></th>';
+  }
+
+  var rowsHtml = '';
+  for (var s = 0; s < slots.length; s++) {
+    var slot = slots[s];
+    rowsHtml += '<tr><td class="hour">' + slot.label + '</td>';
+    for (var d2 = 0; d2 < DAYS_PER_WEEK; d2++) {
+      var dayDate2 = addDays(monday, d2);
+      var slotStartUTC = civilDateTimeToUTC(dayDate2, slot.h, slot.m);
+      var slotEndUTC = new Date(slotStartUTC.getTime() + SLOT_MINUTES * 60000);
+      var intervals = occupiedByDay[d2] || [];
+      var occupied = isSlotOccupied(slotStartUTC, slotEndUTC, intervals);
+      var dot = occupied && hasMonthlyIn(slotStartUTC, slotEndUTC, intervals) ? '<span class="mensual"></span>' : '';
+      rowsHtml += '<td class="' + (occupied ? 'ocupado' : 'disponible') + '">' + dot + '</td>';
+    }
+    rowsHtml += '</tr>';
+  }
+
+  var prevMonday = addDays(monday, -7);
+  var nextMonday = addDays(monday, 7);
+  var canPrev = prevMonday.getTime() >= minMonday.getTime();
+  var canNext = nextMonday.getTime() <= maxMonday.getTime();
+
+  var prevBtn = canPrev
+    ? '<a class="nav-btn" href="' + base + '/?month=' + monthKey + '&start=' + fmtCivil(prevMonday) + '">&larr; Anterior</a>'
+    : '<span class="nav-btn disabled">&larr; Anterior</span>';
+  var nextBtn = canNext
+    ? '<a class="nav-btn" href="' + base + '/?month=' + monthKey + '&start=' + fmtCivil(nextMonday) + '">Siguiente &rarr;</a>'
+    : '<span class="nav-btn disabled">Siguiente &rarr;</span>';
+
+  var rangeLabel = monday.getUTCDate() + ' – ' + sunday.getUTCDate() + ' ' + MESES[sunday.getUTCMonth()].substring(0, 3) + '.';
+  var monthLabel = MESES[opts.monthIndex] + ' ' + opts.monthYear;
+
+  return pageHead() +
 '  <div class="brand"><img class="brand-mark" src="' + LOGO_DATA_URI + '" alt="Espacio Elegant" /></div>' +
 '  <h1>Disponibilidad<span class="sub">' + rangeLabel + '</span></h1>' +
+'  <div class="month-switch"><a href="' + base + '/">' + monthLabel + ' &middot; cambiar mes</a></div>' +
 '  <div class="color-note"><span><span class="swatch oc"></span><b>Rojo</b> = Ocupado</span><span><span class="swatch disp"></span><b>Verde</b> = Disponible</span><span><span class="swatch mens"></span>Alquiler mensual</span></div>' +
 '  <div class="nav">' + prevBtn + nextBtn + '</div>' +
 '  <div class="table-wrap"><table><thead><tr><th></th>' + headerCells + '</tr></thead><tbody>' + rowsHtml + '</tbody></table></div>' +
-  footnote +
+'  <p class="footnote">*Disponibilidad sujeta a cambios. Consultar vigencia al momento de reserva. El alquiler es mínimo una hora.</p>' +
+'</body></html>';
+}
+
+function renderMonthsPage(opts) {
+  var enabled = opts.enabled, base = opts.base;
+  var years = enabled.map(function (m) { return Number(m.split('-')[0]); });
+  var minYear = years.length ? Math.min.apply(null, years) : opts.today.getUTCFullYear();
+  var maxYear = years.length ? Math.max.apply(null, years) : minYear;
+
+  var grid = '';
+  for (var y = minYear; y <= maxYear; y++) {
+    grid += '<div class="year">' + y + '</div>';
+    for (var m = 0; m < 12; m++) {
+      var key = y + '-' + pad(m + 1);
+      if (enabled.indexOf(key) !== -1) {
+        grid += '<a class="month-btn" href="' + base + '/?month=' + key + '">' + MESES[m] + '<small>Ver disponibilidad</small></a>';
+      } else {
+        grid += '<span class="month-btn off">' + MESES[m] + '<small>Próximamente</small></span>';
+      }
+    }
+  }
+
+  return pageHead() +
+'  <div class="brand"><img class="brand-mark" src="' + LOGO_DATA_URI + '" alt="Espacio Elegant" /></div>' +
+'  <h1>Disponibilidad<span class="sub">Elegí el mes</span></h1>' +
+'  <div class="months">' + grid + '</div>' +
 '  <p class="footnote">*Disponibilidad sujeta a cambios. Consultar vigencia al momento de reserva. El alquiler es mínimo una hora.</p>' +
 '</body></html>';
 }
